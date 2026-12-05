@@ -8,8 +8,8 @@ A 4 x 4 pose ``T`` maps a point in the tool frame to the parent frame:
 axes in the parent frame.
 
 The 6D rotation is the first two rows of ``R``, row by row:
-``[R[0, 0], R[0, 1], R[0, 2], R[1, 0], R[1, 1], R[1, 2]]``. It is not the first two
-columns. A 9-value pose holds the position in meters, then the 6D rotation.
+``[R[0, 0], R[0, 1], R[0, 2], R[1, 0], R[1, 1], R[1, 2]]``. A 9-value pose holds the
+position in meters, then the 6D rotation.
 """
 
 import numpy as np
@@ -49,16 +49,17 @@ def blend_rotations(a: np.ndarray, b: np.ndarray, weight) -> np.ndarray:
     """The rotation ``weight`` of the way from ``a`` to ``b`` along the shortest arc
     (slerp), float64 ``[..., 3, 3]``.
 
-    ``a`` and ``b`` are ``[..., 3, 3]`` rotation matrices. ``weight`` broadcasts against
-    their batch shape: 0 gives ``a``, 1 gives ``b``. The rotation angle changes at a
-    constant rate with ``weight``. The result is orthonormal. An element-wise blend of the
-    matrices, the 6D vectors or the quaternions is not: it shrinks the axes.
-    Like `nearest_rotation`, each input that is not orthogonal is first replaced by its
-    nearest rotation.
+    ``a`` and ``b`` are ``[..., 3, 3]`` rotation matrices. ``weight`` is from 0 (``a``) to 1
+    (``b``), and it broadcasts against their batch shape. The angle from ``a`` changes at a
+    constant rate with ``weight``. The result is orthonormal. Like `nearest_rotation`, each
+    input that is not orthogonal is first replaced by its nearest rotation.
+
+    Near 180 degrees apart, the shortest arc can change sides: two targets 0.002 degrees
+    apart, one on each side of 180 degrees from ``a``, give midpoints 180 degrees apart.
     """
+    w = _blend_weight(weight)[..., None]
     qa = _to_quaternion(_orthogonal(a))
     qb = _to_quaternion(_orthogonal(b))
-    w = np.asarray(weight, dtype=np.float64)[..., None]
     dot = np.sum(qa * qb, axis=-1, keepdims=True)
     # q and -q are the same rotation. The sign with a positive dot takes the shortest arc.
     qb = np.where(dot < 0.0, -qb, qb)
@@ -74,18 +75,28 @@ def blend_rotations(a: np.ndarray, b: np.ndarray, weight) -> np.ndarray:
 def blend_poses(a: np.ndarray, b: np.ndarray, weight) -> np.ndarray:
     """The pose ``weight`` of the way from ``a`` to ``b``, float64 ``[..., 4, 4]``.
 
-    The position blends linearly and the rotation with `blend_rotations`. ``weight``
-    broadcasts against the batch shape of the poses: 0 gives ``a``, 1 gives ``b``.
+    The position blends linearly and the rotation with `blend_rotations`. ``weight`` is
+    from 0 (``a``) to 1 (``b``), and it broadcasts against the batch shape of the poses.
     """
     a = np.asarray(a, dtype=np.float64)
     b = np.asarray(b, dtype=np.float64)
-    w = np.asarray(weight, dtype=np.float64)[..., None]
+    w = _blend_weight(weight)[..., None]
     rot = blend_rotations(a[..., :3, :3], b[..., :3, :3], weight)
     out = np.zeros(rot.shape[:-2] + (4, 4))
     out[..., :3, :3] = rot
     out[..., :3, 3] = (1.0 - w) * a[..., :3, 3] + w * b[..., :3, 3]
     out[..., 3, 3] = 1.0
     return out
+
+
+def _blend_weight(weight) -> np.ndarray:
+    """``weight`` as float64. Raises unless every value is from 0 to 1."""
+    w = np.asarray(weight, dtype=np.float64)
+    if not np.isfinite(w).all():
+        raise ValueError("weight holds a NaN or an infinite value. Give weights from 0 to 1.")
+    if w.size and (w.min() < 0.0 or w.max() > 1.0):
+        raise ValueError(f"weight must be from 0 to 1, got {w.min():.3g} to {w.max():.3g}")
+    return w
 
 
 def _orthogonal(mat: np.ndarray) -> np.ndarray:

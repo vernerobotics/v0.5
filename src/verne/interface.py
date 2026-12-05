@@ -198,13 +198,13 @@ class ActionChunk:
         )
 
     def blend(self, other: "ActionChunk", weight) -> "ActionChunk":
-        """``(1 - weight) * self + weight * other``, row by row.
+        """This chunk blended into ``other``, row by row.
 
-        Both chunks must be on the same timestamps: take them with `at`. ``weight`` is one
-        number or one per row, from 0 (this chunk) to 1 (``other``). Positions, jaw
-        openings and progress blend linearly. Rotations blend along the shortest arc
-        (`verne.geometry.blend_rotations`), so each blended rotation is orthonormal. Use
-        it to fade from the running chunk into a new one.
+        ``weight`` is one number or one per row, from 0 (this chunk) to 1 (``other``). Both
+        chunks must be on the same timestamps: take them with `at`. Positions, jaw openings
+        and progress blend linearly. Rotations blend along the shortest arc with
+        `verne.geometry.blend_rotations`, so each blended rotation is orthonormal. Near 180
+        degrees apart, the shortest arc can change sides.
         """
         _require(other, ActionChunk, "other")
         if len(other) != len(self):
@@ -218,11 +218,11 @@ class ActionChunk:
         if (self.left is None) != (other.left is None):
             raise ValueError("the two chunks must hold the same arms")
         w = np.array(weight, dtype=np.float64)
-        if w.shape not in ((), (len(self),)) or not np.isfinite(w).all():
-            raise ValueError(f"weight must be one finite number or [{len(self)}], got {w.shape}")
-        if w.min() < 0.0 or w.max() > 1.0:
-            raise ValueError(f"weight must be from 0 to 1, got {w.min():.3g} to {w.max():.3g}")
+        if w.shape not in ((), (len(self),)):
+            raise ValueError(f"weight must be one number or [{len(self)}], got shape {w.shape}")
         w = np.broadcast_to(w, (len(self),))
+        # blend_poses checks that each weight is from 0 to 1.
+        base = blend_poses(self.base_pose, other.base_pose, w)
 
         def values(a: np.ndarray, b: np.ndarray) -> np.ndarray:
             return ((1.0 - w) * a + w * b).astype(np.float32)
@@ -236,7 +236,7 @@ class ActionChunk:
             self.timestamps,
             arm(self.right, other.right),
             arm(self.left, other.left),
-            blend_poses(self.base_pose, other.base_pose, w),
+            base,
             values(self.progress, other.progress),
         )
 
@@ -318,10 +318,7 @@ def _rigid(value, name: str, batched: bool) -> np.ndarray:
         raise ValueError(
             f"the rotation of {_item(name, error.argmax(), batched)} is not orthonormal: "
             f"R^T R differs from the identity by {error.max():.2g}, more than {RIGID_ATOL:g}. "
-            "Give a rotation matrix, without scale or shear. An element-wise average of "
-            "rotations is not a rotation: blend chunks with ActionChunk.blend or poses with "
-            "verne.geometry.blend_poses, or project a matrix with "
-            "verne.geometry.nearest_rotation."
+            "Give a rotation matrix, without scale or shear."
         )
     pose.flags.writeable = False
     return pose
