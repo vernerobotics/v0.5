@@ -82,6 +82,14 @@ def test_rotation_round_trips():
 FORWARD_LEVEL = np.array([[0.0, 0.0, 1.0], [0.0, 1.0, 0.0], [-1.0, 0.0, 0.0]])
 
 
+def turn(axis, angle) -> np.ndarray:
+    """Rotations of ``angle`` radians (a number or ``[N]``) about ``axis``."""
+    k = np.asarray(axis, dtype=np.float64) / np.linalg.norm(axis)
+    skew = np.array([[0.0, -k[2], k[1]], [k[2], 0.0, -k[0]], [-k[1], k[0], 0.0]])
+    angle = np.asarray(angle, dtype=np.float64)[..., None, None]
+    return np.eye(3) + np.sin(angle) * skew + (1.0 - np.cos(angle)) * (skew @ skew)
+
+
 def rotation_angle(a: np.ndarray, b: np.ndarray) -> np.ndarray:
     cos = (np.trace(np.swapaxes(a, -1, -2) @ b, axis1=-2, axis2=-1) - 1.0) / 2.0
     return np.arccos(np.clip(cos, -1.0, 1.0))
@@ -136,21 +144,39 @@ def test_blend_rotations_follows_the_shortest_arc():
     # One weight per pair. The pairs include a turn of 179 degrees and a turn of 1e-12 rad.
     starts = random_rotations(6)
     turns = np.array([np.pi * 179 / 180, 1e-12, 0.3, 1.0, 2.0, 3.0])
-    axis = np.array([0.6, 0.0, 0.8])
-    skew = np.array([[0.0, -axis[2], axis[1]], [axis[2], 0.0, -axis[0]], [-axis[1], axis[0], 0.0]])
-    steps = np.eye(3) + np.sin(turns)[:, None, None] * skew
-    steps = steps + (1.0 - np.cos(turns))[:, None, None] * (skew @ skew)
     weights = np.linspace(0.1, 0.9, 6)
-    blend = G.blend_rotations(starts, starts @ steps, weights)
+    blend = G.blend_rotations(starts, starts @ turn([0.6, 0.0, 0.8], turns), weights)
     np.testing.assert_allclose(
         np.swapaxes(blend, 1, 2) @ blend, np.broadcast_to(np.eye(3), blend.shape), atol=1e-12
     )
     np.testing.assert_allclose(rotation_angle(starts, blend), weights * turns, atol=1e-9)
 
-    # The element-wise average shrinks the axes by cos(angle / 2).
-    average = (a + b) / 2
-    shrink = np.linalg.svd(average, compute_uv=False).min()
-    np.testing.assert_allclose(shrink, np.cos(total / 2), atol=1e-12)
+    # The element-wise average keeps one axis and shrinks two by cos(angle / 2).
+    shrink = np.linalg.svd((a + b) / 2, compute_uv=False)
+    np.testing.assert_allclose(shrink, [1.0, np.cos(total / 2), np.cos(total / 2)], atol=1e-12)
+
+
+def test_blend_rotations_takes_the_short_way_when_the_quaternion_signs_differ():
+    # The unit quaternions of these two rotations, 30 degrees apart, have a negative dot
+    # product. The blend must use -q for one of them.
+    a = turn([1.0, -1.0, 0.0], np.radians(100))
+    b = a @ turn([0.0, 0.0, 1.0], np.radians(30))
+    assert np.dot(G._to_quaternion(a), G._to_quaternion(b)) < 0
+    for weight in (0.25, 0.5, 0.75):
+        blend = G.blend_rotations(a, b, weight)
+        np.testing.assert_allclose(rotation_angle(a, blend), np.radians(30) * weight, atol=1e-9)
+    np.testing.assert_allclose(G.blend_poses(np.eye(4), np.eye(4), 1.0), np.eye(4))
+
+
+def test_blend_weights_must_be_from_0_to_1():
+    a, b = random_rotations(2)
+    for weight in (1.5, -0.1, [0.5, 2.0]):
+        with pytest.raises(ValueError, match="from 0 to 1"):
+            G.blend_rotations(np.stack([a, a]), np.stack([b, b]), weight)
+    with pytest.raises(ValueError, match="NaN"):
+        G.blend_rotations(a, b, np.nan)
+    with pytest.raises(ValueError, match="from 0 to 1"):
+        G.blend_poses(np.eye(4), np.eye(4), 1.5)
 
 
 def test_blend_poses():

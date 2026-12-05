@@ -55,9 +55,9 @@ The inputs, the outputs, the memory, real-time action chunking and the speed-ups
 - Make a matrix from a quaternion first. Check the element order of your library: SciPy's
   `Rotation.from_quat` reads `[x, y, z, w]`, and other libraries put `w` first. The
   rotation above is `[x, y, z, w] = [0, 0.7071, 0, 0.7071]`, 90 degrees about +y.
-- A pose in a wrong convention, for example the transpose of `R`, is often still a valid
-  rotation. The checks cannot find it. Check one known pose: with the gripper forward and
-  level, `pose[:3, 2]` must be near `[1, 0, 0]` and `pose[:3, 0]` near `[0, 0, -1]`.
+- The transpose of a rotation is always a rotation, so the checks cannot find a transposed
+  `R`. Check one known pose: with the gripper forward and level, `pose[:3, 2]` must be near
+  `[1, 0, 0]` and `pose[:3, 0]` near `[0, 0, -1]`.
 
 ## Threads
 
@@ -86,8 +86,10 @@ The inputs, the outputs, the memory, real-time action chunking and the speed-ups
 | `timestamps` | float64 `[32]` | The target time of each row, in seconds |
 
 `left` is None for a single-arm robot. `chunk.at(times)` returns the chunk at other times,
-with linear interpolation between rows. Each rotation it returns is orthonormal. Use it for
-the target of one control tick, or for the prefix of the next chunk.
+with linear interpolation between rows. Use it for the target of one control tick, or for
+the prefix of the next chunk. Rotations interpolate on their 6D values (see
+[Model rows](#model-rows)) and come back orthonormal. Between two rows less than 2.5
+degrees apart (75 degrees per second), they stay within 0.01 degrees of the shortest arc.
 
 ### Frames
 
@@ -123,30 +125,33 @@ the target of one control tick, or for the prefix of the next chunk.
 `Policy` converts the 4 x 4 poses to model rows and back. You need the rows only when you
 call `WorldActionModel` directly.
 
-**6D rotation.** A 9-value pose holds the position in meters, then a 6D rotation. The 6D
-rotation is the first two rows of `R`, row by row:
-`[R[0, 0], R[0, 1], R[0, 2], R[1, 0], R[1, 1], R[1, 2]]`. It is not the first two columns.
-To decode it, Gram-Schmidt makes the two rows orthonormal, and the third row is their cross
-product. `verne.geometry` holds both conversions:
+**6D rotation.** A 9-value pose holds the position in meters, then a 6D rotation: the first
+two rows of `R`, row by row, `[R[0, 0], R[0, 1], R[0, 2], R[1, 0], R[1, 1], R[1, 2]]`. To
+decode it, Gram-Schmidt makes the two rows orthonormal, and the third row is their cross
+product. This is the layout of PyTorch3D's `matrix_to_rotation_6d` and
+`rotation_6d_to_matrix`. `verne.geometry` holds both conversions:
 
 ```python
 import numpy as np
-from scipy.spatial.transform import Rotation
 
 from verne.geometry import matrix_to_rot6d, rot6d_to_matrix
 
 R = np.array([[0.0, 0.0, 1.0], [0.0, 1.0, 0.0], [-1.0, 0.0, 0.0]])  # forward and level
-d6 = matrix_to_rot6d(R)                                  # [0, 0, 1, 0, 1, 0]: R[0], then R[1]
+d6 = matrix_to_rot6d(R)  # [0, 0, 1, 0, 1, 0]: R[0], then R[1]
 assert np.allclose(rot6d_to_matrix(d6), R)
+```
+
+A quaternion goes through a matrix. This example needs SciPy, which `verne` does not
+install:
+
+```python
+from scipy.spatial.transform import Rotation
 
 s = np.sqrt(0.5)
 R = Rotation.from_quat([0.0, s, 0.0, s]).as_matrix()     # x, y, z, w: the same rotation
 d6 = matrix_to_rot6d(R)                                  # [0, 0, 1, 0, 1, 0]
 q = Rotation.from_matrix(rot6d_to_matrix(d6)).as_quat()  # [0, s, 0, s]
 ```
-
-The first two columns of the same `R` are `[0, 0, -1, 0, 1, 0]`. As a 6D rotation they
-decode to `R.T`, a gripper that points backward.
 
 **Action rows.** A chunk has 32 rows, 1/30 s apart. Each row has 30 values:
 
@@ -165,8 +170,6 @@ decode to `R.T`, a gripper that points backward.
   columns hold the identity pose and an open jaw.
 - Each arm pose is relative to the current pose of the same tool: `inv(T_now) @ T_target`.
   The base pose is relative to the current base pose on the floor.
-- The model reads and writes normalized rows, `x * scale + offset`. The checkpoint holds
-  the scale and the offset (`verne.transforms.Normalizer`).
 
 **Robot state.** The state input has 58 values: the step 1/30 s ago, then the current
 step. Each step has 29 values:
@@ -181,6 +184,12 @@ step. Each step has 29 values:
 
 In the current step, columns 0 to 8 and 10 to 18 are the identity pose. The state holds
 the motion of each tool in the last 1/30 s and the pose of one tool relative to the other.
+
+**Normalization.** The model reads normalized action rows and a normalized state:
+`clamp(x * scale + offset, -5, 5)`. The checkpoint holds the scales and the offsets
+(`verne.transforms.Normalizer`): `[32, 30]` for the actions, one row per chunk row (or
+`[30]` for every row), and `[58]` for the state. The model's action output goes back with
+`(x - offset) / scale`, with no clamp.
 
 ## Memory
 
@@ -230,27 +239,38 @@ Code: [`memory_bank.py`](../src/verne/memory_bank.py),
 
 ### Combining overlapping chunks
 
-- With a prefix, no blend is needed. The new chunk starts with the prefix rows, unchanged.
-  Switch to the new chunk when it arrives.
-- To blend two chunks, for example to fade from the running chunk into the new one, blend
-  the rotations along the shortest arc. Do not average rotation matrices, 6D rotations or
-  quaternions element by element. The average of two rotations that are an angle `a`
-  apart shrinks the axes by `cos(a / 2)`, so it is not a rotation. For two rotations 10
-  degrees apart, `R^T R` of the average is more than 0.005 from the identity. The checks
-  allow 1e-3.
+- With a prefix, do not blend. The new chunk starts with the prefix rows, unchanged, so
+  switch to it when it arrives.
+- Blend only when you plan without a prefix. The new chunk then starts where the model
+  planned it, not where the robot is. Fade into it over the rows that the robot has not
+  run yet:
 
 ```python
-times = t + np.arange(1, 13) / 30         # rows that both chunks cover
-fade = np.linspace(0.0, 1.0, len(times))  # 0 keeps the running chunk, 1 takes the new one
-blended = running.at(times).blend(new.at(times), fade)
+# `new` was planned without a prefix. It arrived at time `now`.
+rows = new.timestamps[new.timestamps > now]         # the rows the robot has not run yet
+fade = np.clip((rows - rows[0]) / 0.2, 0.0, 1.0)    # 0 keeps `running`, 1 takes `new`
+chunk = running.at(rows).blend(new.at(rows), fade)  # the robot runs this chunk from now on
 ```
 
+- `chunk` starts at the target of `running`, fades into `new` over 0.2 s, and then is
+  `new`. End the fade before `running` ends: after its last row, `running.at` holds that
+  row.
 - `ActionChunk.blend` blends positions, jaw openings and progress linearly, and rotations
   along the shortest arc (slerp). Each blended rotation is orthonormal.
-  `verne.geometry.blend_poses` and `blend_rotations` do the same for your own 4 x 4 poses
-  and 3 x 3 rotations.
-- The blended rows are the rows that the robot runs. Give them as the prefix of the next
-  chunk.
+  `verne.geometry.blend_poses` and `blend_rotations` do the same for 4 x 4 poses and 3 x 3
+  rotations. All three take weights from 0 to 1.
+- Do not average rotation matrices element by element. The average of two rotations an
+  angle `a` apart is not a rotation: it shrinks two of its axes by `cos(a / 2)`. At 10
+  degrees apart, `R^T R` of the average is 0.005 to 0.008 from the identity, by axis. The
+  checks allow 1e-3, so they refuse the average only when the two rotations are more than
+  about 4 degrees apart.
+- An average of 6D values, decoded with Gram-Schmidt, is a rotation, but it is off the
+  shortest arc: by up to 0.13 degrees at 10 degrees apart, and up to 2.1 degrees at 40
+  degrees apart. A normalized average of quaternions is on the shortest arc only if you
+  first change `q` to `-q` where the dot product of the two quaternions is negative.
+- Measure an angle only between true rotations. `arccos((trace(Ra.T @ Rb) - 1) / 2)` is
+  wrong for a matrix that is not orthonormal: a rotation scaled by 0.997 reads 5.4 degrees
+  from itself.
 
 ## Inference speed
 

@@ -149,6 +149,10 @@ Without it, motion can jump between chunks. We plan every 0.6 s, in under 0.4 s.
 ([Poses and rotations](docs/interface.md#poses-and-rotations)). A small step along tool +z
 must move the gripper forward.
 
+**Give `Policy` 4 x 4 poses.** It converts them to the model's 6D rotations. To build
+model rows yourself, use `verne.geometry.matrix_to_rot6d`
+([Model rows](docs/interface.md#model-rows)).
+
 **Use a differential IK.** V0.5 outputs end-effector and base poses, not joint angles. A
 small QP per control tick works well, for example with
 [mink](https://github.com/kevinzakka/mink):
@@ -212,9 +216,9 @@ chunk = policy.infer(obs, prefix)                # first chunk: ActionChunk.hold
 ```
 
 Planning must finish within 0.4 s (12 targets). If your controller changes the targets,
-for example with speed limits, give the changed targets as the prefix. To fade from one
-chunk into the next, use `ActionChunk.blend`
-([Combining overlapping chunks](docs/interface.md#combining-overlapping-chunks)).
+for example with speed limits, give the changed targets as the prefix. With a prefix,
+switch to the new chunk when it arrives: do not blend. Blend only when you plan without a
+prefix ([Combining overlapping chunks](docs/interface.md#combining-overlapping-chunks)).
 
 ## Inference speed
 
