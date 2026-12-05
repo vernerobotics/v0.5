@@ -13,12 +13,13 @@ The inputs, the outputs, the memory, real-time action chunking and the speed-ups
 | `timestamp` | `float`, seconds | The capture time, on any clock that only increases. |
 | `instruction` | `str` | The task in plain English. A prompt that fills all the text tokens of the checkpoint raises an error. |
 | `images` | `camera_0` left wrist, `camera_1` right wrist, `camera_2` head; uint8 RGB `[H, W, 3]`, any size | Each image is stretched to 256 x 256, so give the full field of view. The head camera is fixed and sees the whole work area. It is centre-cropped to 87.5%. A missing camera is a black image. |
-| `right`, `left` | `ArmState(pose, gripper)` | The tool pose as a `[4, 4]` homogeneous transform, in meters. The jaw opening from 0.0 (closed) to 1.0 (open). `left=None` for a single-arm robot. |
+| `right`, `left` | `ArmState(pose, gripper)` | The tool pose as a `[4, 4]` homogeneous transform, in meters ([Poses and rotations](#poses-and-rotations)). The jaw opening from 0.0 (closed) to 1.0 (open). `left=None` for a single-arm robot. |
 | `base_pose` | `[4, 4]`, optional | A mobile robot: the pose of the robot base frame in a fixed frame, such as odometry, +x forward, +y left, +z up. V0.5 reads its x, y and yaw. |
 
 - Each type checks its values when you make it: shapes, finite values, uint8 images, and
-  rigid poses (bottom row `[0, 0, 0, 1]`, an orthonormal rotation, no flipped axis). A bad
-  value raises an error that tells you what to fix.
+  rigid poses (bottom row `[0, 0, 0, 1]`, an orthonormal rotation with `R^T R` within 1e-3
+  of the identity, no flipped axis). A bad value raises an error that tells you what to
+  fix.
 - Give each observation once: to `observe` or to `infer`, not to both. A repeated
   timestamp raises an error.
 - Timestamps are in seconds. A gap of more than 0.93 s between two observations raises an
@@ -32,6 +33,31 @@ The inputs, the outputs, the memory, real-time action chunking and the speed-ups
 - `policy.encode_instructions([...])` encodes the instructions of a task before the
   episode, so `infer` does not wait for the text encoder. `infer` encodes a new
   instruction once, on its first chunk.
+
+### Poses and rotations
+
+- An arm pose is a 4 x 4 homogeneous transform `T`, in meters. It maps a point in the tool
+  frame to the robot base frame: `p_base = T @ [x, y, z, 1]`. The position is `T[:3, 3]`,
+  and the bottom row is `[0, 0, 0, 1]`. `base_pose` maps the robot base frame to the fixed
+  frame in the same way.
+- The rotation `R = T[:3, :3]` is orthonormal, with determinant +1. Its columns are the
+  tool axes in the robot base frame: `R[:, 0]` is tool +x, `R[:, 1]` is tool +y and
+  `R[:, 2]` is tool +z, the approach direction.
+- An example: the gripper points forward and level. Tool +z is base +x (forward), tool +x
+  is base -z (down) and tool +y is base +y (left):
+
+  ```python
+  R = np.array([[0.0, 0.0, 1.0],
+                [0.0, 1.0, 0.0],
+                [-1.0, 0.0, 0.0]])
+  ```
+
+- Make a matrix from a quaternion first. Check the element order of your library: SciPy's
+  `Rotation.from_quat` reads `[x, y, z, w]`, and other libraries put `w` first. The
+  rotation above is `[x, y, z, w] = [0, 0.7071, 0, 0.7071]`, 90 degrees about +y.
+- A pose in a wrong convention, for example the transpose of `R`, is often still a valid
+  rotation. The checks cannot find it. Check one known pose: with the gripper forward and
+  level, `pose[:3, 2]` must be near `[1, 0, 0]` and `pose[:3, 0]` near `[0, 0, -1]`.
 
 ## Threads
 
@@ -60,8 +86,8 @@ The inputs, the outputs, the memory, real-time action chunking and the speed-ups
 | `timestamps` | float64 `[32]` | The target time of each row, in seconds |
 
 `left` is None for a single-arm robot. `chunk.at(times)` returns the chunk at other times,
-with linear interpolation between rows. Use it for the target of one control tick, or for
-the prefix of the next chunk.
+with linear interpolation between rows. Each rotation it returns is orthonormal. Use it for
+the target of one control tick, or for the prefix of the next chunk.
 
 ### Frames
 
@@ -94,12 +120,67 @@ the prefix of the next chunk.
 
 ### Model rows
 
-Inside the model a row has 30 values: for each arm a 9-value pose (position, then the first
-two rows of the rotation matrix) and a gripper value, then a 9-value base pose, then
-progress. Arm poses are relative to the current tool pose of the same arm, and the base
-pose is relative to the current base pose. The robot state input is relative too: each
-arm's pose 1/30 s ago in its current tool frame, and the right tool pose in the left tool
-frame. `Policy` converts to and from absolute 4 x 4 poses.
+`Policy` converts the 4 x 4 poses to model rows and back. You need the rows only when you
+call `WorldActionModel` directly.
+
+**6D rotation.** A 9-value pose holds the position in meters, then a 6D rotation. The 6D
+rotation is the first two rows of `R`, row by row:
+`[R[0, 0], R[0, 1], R[0, 2], R[1, 0], R[1, 1], R[1, 2]]`. It is not the first two columns.
+To decode it, Gram-Schmidt makes the two rows orthonormal, and the third row is their cross
+product. `verne.geometry` holds both conversions:
+
+```python
+import numpy as np
+from scipy.spatial.transform import Rotation
+
+from verne.geometry import matrix_to_rot6d, rot6d_to_matrix
+
+R = np.array([[0.0, 0.0, 1.0], [0.0, 1.0, 0.0], [-1.0, 0.0, 0.0]])  # forward and level
+d6 = matrix_to_rot6d(R)                                  # [0, 0, 1, 0, 1, 0]: R[0], then R[1]
+assert np.allclose(rot6d_to_matrix(d6), R)
+
+s = np.sqrt(0.5)
+R = Rotation.from_quat([0.0, s, 0.0, s]).as_matrix()     # x, y, z, w: the same rotation
+d6 = matrix_to_rot6d(R)                                  # [0, 0, 1, 0, 1, 0]
+q = Rotation.from_matrix(rot6d_to_matrix(d6)).as_quat()  # [0, s, 0, s]
+```
+
+The first two columns of the same `R` are `[0, 0, -1, 0, 1, 0]`. As a 6D rotation they
+decode to `R.T`, a gripper that points backward.
+
+**Action rows.** A chunk has 32 rows, 1/30 s apart. Each row has 30 values:
+
+| Columns | Value |
+|---|---|
+| 0 to 2 | Left tool position, m |
+| 3 to 8 | Left tool rotation, 6D |
+| 9 | Left jaw opening, 0 closed to 1 open |
+| 10 to 12 | Right tool position, m |
+| 13 to 18 | Right tool rotation, 6D |
+| 19 | Right jaw opening |
+| 20 to 28 | Base pose on the floor: x, y, 0, then the 6D rotation of the yaw |
+| 29 | Progress, 0 to 1 |
+
+- The left arm comes first. A single-arm robot uses the right arm columns, and the left
+  columns hold the identity pose and an open jaw.
+- Each arm pose is relative to the current pose of the same tool: `inv(T_now) @ T_target`.
+  The base pose is relative to the current base pose on the floor.
+- The model reads and writes normalized rows, `x * scale + offset`. The checkpoint holds
+  the scale and the offset (`verne.transforms.Normalizer`).
+
+**Robot state.** The state input has 58 values: the step 1/30 s ago, then the current
+step. Each step has 29 values:
+
+| Columns of a step | Value |
+|---|---|
+| 0 to 8 | Left tool pose, in the current left tool frame |
+| 9 | Left jaw opening |
+| 10 to 18 | Right tool pose, in the current right tool frame |
+| 19 | Right jaw opening |
+| 20 to 28 | Right tool pose, in the left tool frame. Zeros for a single-arm robot. |
+
+In the current step, columns 0 to 8 and 10 to 18 are the identity pose. The state holds
+the motion of each tool in the last 1/30 s and the pose of one tool relative to the other.
 
 ## Memory
 
@@ -146,6 +227,30 @@ Code: [`memory_bank.py`](../src/verne/memory_bank.py),
 - `infer` checks the observation and the prefix before it changes the policy. A call that
   raises leaves the policy as it was, so you can retry with fixed inputs.
 - `reset(seed=...)` sets the sampling noise. The default seed is 0.
+
+### Combining overlapping chunks
+
+- With a prefix, no blend is needed. The new chunk starts with the prefix rows, unchanged.
+  Switch to the new chunk when it arrives.
+- To blend two chunks, for example to fade from the running chunk into the new one, blend
+  the rotations along the shortest arc. Do not average rotation matrices, 6D rotations or
+  quaternions element by element. The average of two rotations that are an angle `a`
+  apart shrinks the axes by `cos(a / 2)`, so it is not a rotation. For two rotations 10
+  degrees apart, `R^T R` of the average is more than 0.005 from the identity. The checks
+  allow 1e-3.
+
+```python
+times = t + np.arange(1, 13) / 30         # rows that both chunks cover
+fade = np.linspace(0.0, 1.0, len(times))  # 0 keeps the running chunk, 1 takes the new one
+blended = running.at(times).blend(new.at(times), fade)
+```
+
+- `ActionChunk.blend` blends positions, jaw openings and progress linearly, and rotations
+  along the shortest arc (slerp). Each blended rotation is orthonormal.
+  `verne.geometry.blend_poses` and `blend_rotations` do the same for your own 4 x 4 poses
+  and 3 x 3 rotations.
+- The blended rows are the rows that the robot runs. Give them as the prefix of the next
+  chunk.
 
 ## Inference speed
 

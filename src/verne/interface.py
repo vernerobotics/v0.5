@@ -12,13 +12,15 @@ from dataclasses import dataclass
 
 import numpy as np
 
-from .geometry import floor_pose, matrix_to_pose, pose_to_matrix
+from .geometry import blend_poses, floor_pose, matrix_to_pose, pose_to_matrix
 
 DATA_RATE_HZ = 30.0
 DATA_STEP_S = 1.0 / DATA_RATE_HZ
 CAMERA_KEYS = ("camera_0", "camera_1", "camera_2")
 # Largest error of a pose's bottom row and of R^T R from the identity.
 RIGID_ATOL = 1e-3
+# Largest difference of two row times that `ActionChunk.blend` takes as the same time.
+BLEND_TIME_ATOL_S = 1e-6
 
 
 @dataclass(frozen=True)
@@ -27,9 +29,11 @@ class ArmState:
 
     Attributes:
         pose: the tool pose, a float64 ``[4, 4]`` homogeneous transform in meters, in the
-            robot base frame (+x forward, +y left, +z up). Tool axes: +z points out of the
-            gripper along the approach direction. When the gripper points forward and
-            level, +x points down and +y points left.
+            robot base frame (+x forward, +y left, +z up). It maps tool coordinates to
+            base coordinates, so the columns of ``pose[:3, :3]`` are the tool axes in the
+            base frame. Tool axes: +z points out of the gripper along the approach
+            direction. When the gripper points forward and level, +x points down and +y
+            points left: ``pose[:3, :3]`` is ``[[0, 0, 1], [0, 1, 0], [-1, 0, 0]]``.
         gripper: the jaw opening, from 0.0 (closed) to 1.0 (fully open).
     """
 
@@ -193,6 +197,49 @@ class ActionChunk:
             times, arm(self.right), arm(self.left), poses(self.base_pose), values(self.progress)
         )
 
+    def blend(self, other: "ActionChunk", weight) -> "ActionChunk":
+        """``(1 - weight) * self + weight * other``, row by row.
+
+        Both chunks must be on the same timestamps: take them with `at`. ``weight`` is one
+        number or one per row, from 0 (this chunk) to 1 (``other``). Positions, jaw
+        openings and progress blend linearly. Rotations blend along the shortest arc
+        (`verne.geometry.blend_rotations`), so each blended rotation is orthonormal. Use
+        it to fade from the running chunk into a new one.
+        """
+        _require(other, ActionChunk, "other")
+        if len(other) != len(self):
+            raise ValueError(f"other holds {len(other)} rows, this chunk {len(self)}")
+        offset = float(np.abs(other.timestamps - self.timestamps).max())
+        if offset > BLEND_TIME_ATOL_S:
+            raise ValueError(
+                f"the two chunks must be on the same timestamps, but a row is {offset * 1e3:.3g} "
+                "ms off. Take both at the same times: a.at(times).blend(b.at(times), weight)."
+            )
+        if (self.left is None) != (other.left is None):
+            raise ValueError("the two chunks must hold the same arms")
+        w = np.array(weight, dtype=np.float64)
+        if w.shape not in ((), (len(self),)) or not np.isfinite(w).all():
+            raise ValueError(f"weight must be one finite number or [{len(self)}], got {w.shape}")
+        if w.min() < 0.0 or w.max() > 1.0:
+            raise ValueError(f"weight must be from 0 to 1, got {w.min():.3g} to {w.max():.3g}")
+        w = np.broadcast_to(w, (len(self),))
+
+        def values(a: np.ndarray, b: np.ndarray) -> np.ndarray:
+            return ((1.0 - w) * a + w * b).astype(np.float32)
+
+        def arm(a: ArmTargets | None, b: ArmTargets | None) -> ArmTargets | None:
+            if a is None or b is None:
+                return None
+            return ArmTargets(blend_poses(a.pose, b.pose, w), values(a.gripper, b.gripper))
+
+        return ActionChunk(
+            self.timestamps,
+            arm(self.right, other.right),
+            arm(self.left, other.left),
+            blend_poses(self.base_pose, other.base_pose, w),
+            values(self.progress, other.progress),
+        )
+
     @classmethod
     def hold(cls, obs: Observation, num_rows: int) -> "ActionChunk":
         """The robot held still at ``obs``: its poses and grippers, ``num_rows`` times.
@@ -262,17 +309,26 @@ def _rigid(value, name: str, batched: bool) -> np.ndarray:
     det = np.linalg.det(rot)
     if det.min() <= 0:
         raise ValueError(
-            f"the rotation of {name} has determinant {det.min():.3f}: one axis is flipped. "
-            "Give a right-handed frame with the tool axes of ArmState."
+            f"the rotation of {_item(name, det.argmin(), batched)} has determinant "
+            f"{det.min():.3f}: one axis is flipped. Give a right-handed frame with the tool "
+            "axes of ArmState."
         )
-    error = np.abs(np.swapaxes(rot, -1, -2) @ rot - np.eye(3)).max()
-    if error > RIGID_ATOL:
+    error = np.abs(np.swapaxes(rot, -1, -2) @ rot - np.eye(3)).max(axis=(-2, -1))
+    if error.max() > RIGID_ATOL:
         raise ValueError(
-            f"the rotation of {name} is not orthonormal: R^T R differs from the identity by "
-            f"{error:.2g}. Give a rotation matrix, without scale or shear."
+            f"the rotation of {_item(name, error.argmax(), batched)} is not orthonormal: "
+            f"R^T R differs from the identity by {error.max():.2g}, more than {RIGID_ATOL:g}. "
+            "Give a rotation matrix, without scale or shear. An element-wise average of "
+            "rotations is not a rotation: blend chunks with ActionChunk.blend or poses with "
+            "verne.geometry.blend_poses, or project a matrix with "
+            "verne.geometry.nearest_rotation."
         )
     pose.flags.writeable = False
     return pose
+
+
+def _item(name: str, index, batched: bool) -> str:
+    return f"{name}[{int(index)}]" if batched else name
 
 
 def _series(value, length: int, name: str) -> np.ndarray:

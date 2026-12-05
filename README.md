@@ -145,7 +145,9 @@ the prefix of the next call ([Real-time action chunking](#real-time-action-chunk
 Without it, motion can jump between chunks. We plan every 0.6 s, in under 0.4 s.
 
 **Check the frames.** Arm poses are in the robot base frame; the tool frame is in
-[Output space](#output-space). A small step along tool +z must move the gripper forward.
+[Output space](#output-space). The columns of a pose's rotation are the tool axes
+([Poses and rotations](docs/interface.md#poses-and-rotations)). A small step along tool +z
+must move the gripper forward.
 
 **Use a differential IK.** V0.5 outputs end-effector and base poses, not joint angles. A
 small QP per control tick works well, for example with
@@ -210,7 +212,9 @@ chunk = policy.infer(obs, prefix)                # first chunk: ActionChunk.hold
 ```
 
 Planning must finish within 0.4 s (12 targets). If your controller changes the targets,
-for example with speed limits, give the changed targets as the prefix.
+for example with speed limits, give the changed targets as the prefix. To fade from one
+chunk into the next, use `ActionChunk.blend`
+([Combining overlapping chunks](docs/interface.md#combining-overlapping-chunks)).
 
 ## Inference speed
 

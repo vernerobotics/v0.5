@@ -78,6 +78,91 @@ def test_rotation_round_trips():
         G.nearest_rotation(np.diag([1.0, 1.0, -1.0]))
 
 
+# The gripper points forward and level: tool +z along base +x, tool +x down, tool +y left.
+FORWARD_LEVEL = np.array([[0.0, 0.0, 1.0], [0.0, 1.0, 0.0], [-1.0, 0.0, 0.0]])
+
+
+def rotation_angle(a: np.ndarray, b: np.ndarray) -> np.ndarray:
+    cos = (np.trace(np.swapaxes(a, -1, -2) @ b, axis1=-2, axis2=-1) - 1.0) / 2.0
+    return np.arccos(np.clip(cos, -1.0, 1.0))
+
+
+def test_rot6d_holds_the_first_two_rows():
+    # FORWARD_LEVEL is not symmetric, so its rows and its columns give different 6D values.
+    d6 = G.matrix_to_rot6d(FORWARD_LEVEL)
+    np.testing.assert_array_equal(d6, [0.0, 0.0, 1.0, 0.0, 1.0, 0.0])
+    np.testing.assert_array_equal(G.rot6d_to_matrix(d6), FORWARD_LEVEL)
+    # The first two columns decode to the transpose: a gripper that points backward.
+    columns = FORWARD_LEVEL[:, :2].T.reshape(6)
+    np.testing.assert_array_equal(G.rot6d_to_matrix(columns), FORWARD_LEVEL.T)
+    assert G.rot6d_to_matrix(columns)[0, 2] == -1.0
+
+    rots = random_rotations(20)
+    np.testing.assert_array_equal(G.matrix_to_rot6d(rots), rots[:, :2, :].reshape(20, 6))
+    pose = np.eye(4)
+    pose[:3, :3] = FORWARD_LEVEL
+    pose[:3, 3] = [0.4, -0.2, 0.3]
+    np.testing.assert_allclose(T.pose_vector(pose), [0.4, -0.2, 0.3, 0, 0, 1, 0, 1, 0], atol=1e-7)
+
+
+def test_model_row_layout():
+    assert (T.CHUNK_SIZE, T.ACTION_DIM, T.PROPRIO_DIM) == (32, 30, 58)
+    assert T.POSE_COLUMNS == (0, 10) and T.GRIPPER_COLUMNS == (9, 19)
+    assert T.BASE_COLUMNS == slice(20, 29) and T.PROGRESS_COLUMN == 29
+    left, right = random_poses(2)
+    base = random_floor_poses(1)[0]
+    chunk = ActionChunk(
+        [1.0], targets(right[None], 0.8), targets(left[None], 0.2), base[None], [0.4]
+    )
+    row = T.to_model_rows(*T.prefix_rows(chunk))[0]
+    for start, pose in ((0, left), (10, right), (20, base)):
+        np.testing.assert_allclose(row[start : start + 3], pose[:3, 3], atol=1e-6)
+        np.testing.assert_allclose(row[start + 3 : start + 9], pose[:2, :3].reshape(6), atol=1e-6)
+    np.testing.assert_allclose(row[[9, 19, 29]], [0.2, 0.8, 0.4], atol=1e-7)
+
+
+def test_blend_rotations_follows_the_shortest_arc():
+    a, b = random_rotations(2)
+    total = rotation_angle(a, b)
+    np.testing.assert_allclose(G.blend_rotations(a, b, 0.0), a, atol=1e-12)
+    np.testing.assert_allclose(G.blend_rotations(a, b, 1.0), b, atol=1e-12)
+    for weight in (0.25, 0.5, 0.9):
+        blend = G.blend_rotations(a, b, weight)
+        np.testing.assert_allclose(blend.T @ blend, np.eye(3), atol=1e-12)
+        np.testing.assert_allclose(np.linalg.det(blend), 1.0, atol=1e-12)
+        np.testing.assert_allclose(rotation_angle(a, blend), weight * total, atol=1e-9)
+        np.testing.assert_allclose(rotation_angle(blend, b), (1 - weight) * total, atol=1e-9)
+
+    # One weight per pair. The pairs include a turn of 179 degrees and a turn of 1e-12 rad.
+    starts = random_rotations(6)
+    turns = np.array([np.pi * 179 / 180, 1e-12, 0.3, 1.0, 2.0, 3.0])
+    axis = np.array([0.6, 0.0, 0.8])
+    skew = np.array([[0.0, -axis[2], axis[1]], [axis[2], 0.0, -axis[0]], [-axis[1], axis[0], 0.0]])
+    steps = np.eye(3) + np.sin(turns)[:, None, None] * skew
+    steps = steps + (1.0 - np.cos(turns))[:, None, None] * (skew @ skew)
+    weights = np.linspace(0.1, 0.9, 6)
+    blend = G.blend_rotations(starts, starts @ steps, weights)
+    np.testing.assert_allclose(
+        np.swapaxes(blend, 1, 2) @ blend, np.broadcast_to(np.eye(3), blend.shape), atol=1e-12
+    )
+    np.testing.assert_allclose(rotation_angle(starts, blend), weights * turns, atol=1e-9)
+
+    # The element-wise average shrinks the axes by cos(angle / 2).
+    average = (a + b) / 2
+    shrink = np.linalg.svd(average, compute_uv=False).min()
+    np.testing.assert_allclose(shrink, np.cos(total / 2), atol=1e-12)
+
+
+def test_blend_poses():
+    a, b = random_poses(2)
+    blend = G.blend_poses(a, b, 0.25)
+    np.testing.assert_allclose(blend[:3, 3], 0.75 * a[:3, 3] + 0.25 * b[:3, 3], atol=1e-12)
+    np.testing.assert_allclose(blend[:3, :3], G.blend_rotations(a[:3, :3], b[:3, :3], 0.25))
+    np.testing.assert_array_equal(blend[3], [0.0, 0.0, 0.0, 1.0])
+    batch = G.blend_poses(random_poses(5), random_poses(5), np.linspace(0, 1, 5))
+    assert batch.shape == (5, 4, 4)
+
+
 def test_resize_image():
     image = RNG.integers(0, 256, size=(64, 80, 3), dtype=np.uint8)
     np.testing.assert_array_equal(T.resize_image(image, 64, 80), image)
